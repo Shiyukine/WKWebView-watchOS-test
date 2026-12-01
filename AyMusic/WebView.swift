@@ -1,102 +1,121 @@
 import Darwin
 import SwiftUI
 
-/// The legacy `UIWebView` on watchOS.
+/// A `WKWebView` on watchOS, set up for Spotify and YouTube.
 ///
-/// `WKWebView` can also be loaded on the watch, but in the simulator it refused
-/// to play MP3 audio, while `UIWebView` played it.
-///
-/// Neither is part of the public watchOS SDK, so the class is loaded at runtime
-/// and driven through the Objective-C runtime. This relies on private API: it
-/// can break with any watchOS update and App Review is likely to reject it.
+/// WebKit is not part of the public watchOS SDK, so its classes are loaded at
+/// runtime and driven through the Objective-C runtime. This relies on private
+/// API: it can break with any watchOS update and App Review is likely to reject
+/// it.
 struct WebView: _UIViewRepresentable {
     let url: URL
-    let textInput: WebTextInput
-    /// See `setDRM`.
-    let allowsDRM: Bool
-
-    /// The web view does not retain its delegate.
-    private static let tapFix = TapFix()
-
-    private static let webViewClass: NSObject.Type? = {
-        dlopen("/System/Library/PrivateFrameworks/WebKitLegacy.framework/WebKitLegacy", RTLD_NOW)
-        KeyboardLayoutFix.install()
-        #if !targetEnvironment(simulator)
-        SessionURLProtocol.install()
-        #endif
-        return NSClassFromString("UIWebView") as? NSObject.Type
-    }()
-
-    static var isAvailable: Bool { webViewClass != nil }
-
-    /// Sites decide which version to serve from this, so claim to be Safari on a Mac.
-    static let desktopUserAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-        + "(KHTML, like Gecko) Version/27.2 Safari/605.1.15"
 
     func makeUIView(context: Context) -> NSObject {
-        Self.setDRM(enabled: allowsDRM)
-        Self.enableWebSocket()
-        // Only created after `isAvailable` has been checked.
-        let webView = Self.webViewClass!.init()
-        Self.setDesktopUserAgent(of: webView)
-        webView.setValue(false, forKey: "mediaPlaybackRequiresUserAction")
-        webView.setValue(true, forKey: "allowsInlineMediaPlayback")
-        webView.setValue(Self.tapFix, forKey: "delegate")
-        let request = URLRequest(url: url) as NSURLRequest
-        _ = webView.perform(NSSelectorFromString("loadRequest:"), with: request)
-        // The bridge waits for the page's script on the main thread, so a busy
-        // page freezes the app. Embeds have no text fields: leave them alone.
-        if !url.path.hasPrefix("/embed/") {
-            textInput.attach(to: webView)
+        let webView = Self.makeWebView()
+        webView.setValue(userAgent, forKey: "customUserAgent")
+        Self.enableFeatures(of: webView)
+        for script in scripts {
+            Self.addScript(script, to: webView)
         }
+        _ = webView.perform(NSSelectorFromString("loadRequest:"), with: URLRequest(url: url) as NSURLRequest)
+        // Deferred: the side insets are only added once the view is on screen.
+        DispatchQueue.main.async { Self.removeSideInsets(from: webView) }
         return webView
     }
 
     func updateUIView(_ webView: NSObject, context: Context) {}
 
-    /// On a real watch `UIWebView` ignores the user agent in the defaults and
-    /// says it is an iPhone, so it is set on the engine's `WebView` inside.
-    private static func setDesktopUserAgent(of webView: NSObject) {
-        guard webView.responds(to: NSSelectorFromString("_documentView")),
-              let documentView = webView.value(forKey: "documentView") as? NSObject,
-              documentView.responds(to: NSSelectorFromString("webView")),
-              let engine = documentView.value(forKey: "webView") as? NSObject,
-              engine.responds(to: NSSelectorFromString("setCustomUserAgent:"))
-        else { return }
-        engine.setValue(desktopUserAgent, forKey: "customUserAgent")
-    }
+    // MARK: - Per site
 
-    /// `WebSocket` is off by default on watchOS. Connections also need the audio
-    /// session from `AudioStreaming` to be active.
-    private static func enableWebSocket() {
-        let key = "WebKitWebSocketEnabled"
-        UserDefaults.standard.set(true, forKey: key)
-        let selector = NSSelectorFromString("_setBoolValue:forKey:")
-        guard let cls: AnyObject = NSClassFromString("WebPreferences"),
-              let preferences = cls.perform(NSSelectorFromString("standardPreferences"))?
-                  .takeUnretainedValue() as? NSObject,
-              preferences.responds(to: selector)
-        else { return }
-        typealias Setter = @convention(c) (AnyObject, Selector, Bool, NSString) -> Void
-        unsafeBitCast(preferences.method(for: selector), to: Setter.self)(preferences, selector, true, key as NSString)
-    }
+    private var isSpotify: Bool { url.host?.hasSuffix("spotify.com") == true }
+    private var isYouTube: Bool { url.host?.hasSuffix("youtube.com") == true }
 
-    /// Whether pages are offered encrypted media (DRM).
-    ///
-    /// On a real watch, signed out, Spotify's embedded player did nothing on Play
-    /// when DRM was offered, and played the preview clip without it. Must be set
-    /// before the web view is created, and is remembered between launches.
-    private static func setDRM(enabled: Bool) {
-        guard let cls: AnyObject = NSClassFromString("WebPreferences"),
-              let preferences = cls.perform(NSSelectorFromString("standardPreferences"))?
-                  .takeUnretainedValue() as? NSObject
-        else { return }
-        typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
-        for name in ["setEncryptedMediaAPIEnabled:", "setLegacyEncryptedMediaAPIEnabled:"] {
-            let selector = NSSelectorFromString(name)
-            guard preferences.responds(to: selector) else { continue }
-            unsafeBitCast(preferences.method(for: selector), to: Setter.self)(preferences, selector, enabled)
+    private var userAgent: String {
+        // Spotify's embed gives Safari and mobile browsers only a preview clip.
+        if isSpotify && url.path.hasPrefix("/embed/") {
+            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
         }
+        // YouTube's desktop site needs Media Source Extensions, which the watch
+        // lacks. An iPhone is served streams that play without them.
+        if isYouTube {
+            return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1"
+        }
+        // Safari on a Mac, for desktop versions.
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
+    }
+
+    private var scripts: [String] {
+        var scripts = [PageScripts.reportOnline]
+        if isYouTube { scripts.append(PageScripts.hideVideo) }
+        if isSpotify { scripts.append(PageScripts.keepAlive) }
+        return scripts
+    }
+
+    // MARK: - WebKit
+
+    /// Lets `play()` work without a tap. Spotify calls it only after fetching
+    /// the track, too late to count as one. This can only be set on the
+    /// configuration, before the web view exists.
+    private static func makeWebView() -> NSObject {
+        dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_NOW)
+        let viewClass: AnyObject = NSClassFromString("WKWebView")!
+        let configuration = (NSClassFromString("WKWebViewConfiguration") as! NSObject.Type).init()
+        // 0 is `WKAudiovisualMediaTypes` none.
+        configuration.setValue(0, forKey: "mediaTypesRequiringUserActionForPlayback")
+        configuration.setValue(true, forKey: "allowsInlineMediaPlayback")
+        let allocated = viewClass.perform(NSSelectorFromString("alloc"))!.takeUnretainedValue()
+        let selector = NSSelectorFromString("initWithFrame:configuration:")
+        typealias Initializer = @convention(c) (AnyObject, Selector, CGRect, AnyObject) -> Unmanaged<AnyObject>
+        let initialize = unsafeBitCast(allocated.method(for: selector), to: Initializer.self)
+        return initialize(allocated, selector, .zero, configuration).takeRetainedValue() as! NSObject
+    }
+
+    /// Turns on what watchOS has off. Without `AVFoundationEnabled` no audio
+    /// format plays. Spotify needs WebSockets, whose connections also need the
+    /// audio session from `AyMusicApp` to be active.
+    private static func enableFeatures(of webView: NSObject) {
+        guard let preferences = webView.value(forKeyPath: "configuration.preferences") as? NSObject,
+              let preferencesClass: AnyObject = NSClassFromString("WKPreferences"),
+              let features = preferencesClass.perform(NSSelectorFromString("_features"))?
+                  .takeUnretainedValue() as? [NSObject]
+        else { return }
+        let wanted = ["AVFoundationEnabled", "WebSocketEnabled"]
+        let selector = NSSelectorFromString("_setEnabled:forFeature:")
+        typealias Setter = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        let set = unsafeBitCast(preferences.method(for: selector), to: Setter.self)
+        for feature in features {
+            if let key = feature.value(forKey: "key") as? String, wanted.contains(key) {
+                set(preferences, selector, true, feature)
+            }
+        }
+    }
+
+    /// Runs `source` in each page before the page's own scripts.
+    private static func addScript(_ source: String, to webView: NSObject) {
+        guard let controller = webView.value(forKeyPath: "configuration.userContentController") as? NSObject,
+              let scriptClass: AnyObject = NSClassFromString("WKUserScript"),
+              let allocated = scriptClass.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue()
+        else { return }
+        let selector = NSSelectorFromString("initWithSource:injectionTime:forMainFrameOnly:")
+        typealias Initializer = @convention(c) (AnyObject, Selector, NSString, Int, Bool) -> Unmanaged<AnyObject>
+        let initialize = unsafeBitCast(allocated.method(for: selector), to: Initializer.self)
+        // 0 is `WKUserScriptInjectionTime.atDocumentStart`.
+        let script = initialize(allocated, selector, source as NSString, 0, true).takeRetainedValue()
+        _ = controller.perform(NSSelectorFromString("addUserScript:"), with: script)
+    }
+
+    /// WebKit insets the page by 15 points on each side, which pushes its right
+    /// edge off screen. The vertical safe area is handled separately and stays.
+    private static func removeSideInsets(from webView: NSObject) {
+        guard let scrollView = webView.value(forKey: "scrollView") as? NSObject,
+              let inset = scrollView.value(forKey: "contentInset") as? NSValue
+        else { return }
+        // `UIEdgeInsets` is not public on watchOS, so a zero value is built from
+        // its type encoding. 32 bytes covers four `CGFloat`s on every watch.
+        let zero = [UInt8](repeating: 0, count: 32)
+        let noInset = zero.withUnsafeBytes {
+            NSValue(bytes: $0.baseAddress!, objCType: inset.objCType)
+        }
+        scrollView.setValue(noInset, forKey: "contentInset")
     }
 }

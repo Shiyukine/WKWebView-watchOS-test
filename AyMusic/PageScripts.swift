@@ -1,10 +1,34 @@
-/// A silent clip that the page plays whenever it plays nothing else.
-///
-/// On a real watch the web player's WebSocket closed after about 30 to 40 s
-/// without audio and did not come back, while it stayed open during playback.
-/// The price is battery: the watch sees an app that never stops playing.
-enum KeepAlive {
-    static let script = #"""
+/// JavaScript added to pages to work around what a real watch gets wrong.
+enum PageScripts {
+    /// Pages are told they are offline although requests get through, and
+    /// Spotify then never opens its WebSocket: no last track, and Play does
+    /// nothing.
+    static let reportOnline = #"""
+    Object.defineProperty(Navigator.prototype, 'onLine', { configurable: true, get: function () { return true; } });
+    window.addEventListener('offline', function (event) { event.stopImmediatePropagation(); }, true);
+    """#
+
+    /// For YouTube, which then plays sound only. WebKit crashes the app as soon
+    /// as it creates the view that shows a `<video>`, so none is rendered.
+    static let hideVideo = #"""
+    (function () {
+        // Missing on the watch, and YouTube throws without it.
+        if (!navigator.mediaSession) {
+            Object.defineProperty(navigator, 'mediaSession', {
+                value: { setActionHandler: function () {}, setPositionState: function () {}, metadata: null, playbackState: 'none' }
+            });
+        }
+        var style = document.createElement('style');
+        // `display: none` keeps the sound and creates no video layer.
+        style.textContent = 'video { display: none !important; }';
+        document.documentElement.appendChild(style);
+    })();
+    """#
+
+    /// Plays a silent clip whenever the page plays nothing else. Spotify's
+    /// WebSocket otherwise closes after about 30 to 40 s without audio and does
+    /// not come back. The price is battery.
+    static let keepAlive = #"""
     (function () {
         if (window.top !== window) return;
         // Ten seconds of silence as a WAV file: 8 kHz, mono, 16 bit.
@@ -27,7 +51,7 @@ enum KeepAlive {
             if (busy.size) return silence.pause();
             if (!silence.paused) return;
             var started = play.call(silence);
-            if (started) started.catch(function (e) { console.log('keep-alive refused: ' + e.name); });
+            if (started) started.catch(function () {});
         }
         // Not at once: a player pauses and resumes while changing tracks.
         function later() {
@@ -38,7 +62,6 @@ enum KeepAlive {
             busy.delete(media);
             later();
         }
-        silence.addEventListener('playing', function () { console.log('keep-alive playing'); });
         silence.addEventListener('pause', later);
 
         HTMLMediaElement.prototype.play = function () {
