@@ -46,7 +46,7 @@ struct WebView: _UIViewRepresentable {
 
     private var scripts: [String] {
         var scripts = [PageScripts.reportOnline]
-        if isYouTube { scripts.append(PageScripts.hideVideo) }
+        if isYouTube { scripts += [PageScripts.hideVideo, PageScripts.stayVisible] }
         if isSpotify { scripts.append(PageScripts.keepAlive) }
         return scripts
     }

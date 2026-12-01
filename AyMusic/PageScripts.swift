@@ -25,6 +25,33 @@ enum PageScripts {
     })();
     """#
 
+    /// For YouTube, whose video then keeps playing in the background. WebKit
+    /// pauses media when the app leaves the screen, so it is started again, and
+    /// the page is told it stays visible so that it does not pause it as well.
+    static let stayVisible = #"""
+    (function () {
+        var realState = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState').get;
+        var away = function () { return realState.call(document) === 'hidden'; };
+        Object.defineProperty(Document.prototype, 'hidden', { configurable: true, get: function () { return false; } });
+        Object.defineProperty(Document.prototype, 'visibilityState', { configurable: true, get: function () { return 'visible'; } });
+        ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'blur'].forEach(function (name) {
+            document.addEventListener(name, function (event) { event.stopImmediatePropagation(); }, true);
+            window.addEventListener(name, function (event) { event.stopImmediatePropagation(); }, true);
+        });
+        var pause = HTMLMediaElement.prototype.pause;
+        HTMLMediaElement.prototype.pause = function () {
+            if (!away()) return pause.apply(this, arguments);
+        };
+        document.addEventListener('pause', function (event) {
+            var media = event.target;
+            // The page is only marked hidden a moment after WebKit's pause.
+            setTimeout(function () {
+                if (away() && media.paused) media.play().catch(function () {});
+            }, 300);
+        }, true);
+    })();
+    """#
+
     /// Plays a silent clip whenever the page plays nothing else. Spotify's
     /// WebSocket otherwise closes after about 30 to 40 s without audio and does
     /// not come back. The price is battery.
